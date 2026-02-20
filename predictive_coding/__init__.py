@@ -1,16 +1,24 @@
 """Predictive coding feasibility toolkit."""
 
-from .config import BaselineConfig, DataConfig, ExperimentConfig, PCTrainingConfig
+from .config import (
+    BaselineConfig,
+    DataConfig,
+    ExperimentConfig,
+    ModelConfig,
+    PCTrainingConfig,
+    VisionPCConfig,
+)
 from .data import DatasetSplit, build_dataset, iterate_batches
 from .experiment import run_experiment, run_predictive_coding_training
 from .vision_data import VisionDatasetSplit, load_vision_dataset
-from .vision_experiment import VisionPCConfig, train_pc_vision
+from .vision_experiment import train_pc_vision
 
 __all__ = [
     "BaselineConfig",
     "DataConfig",
     "DatasetSplit",
     "ExperimentConfig",
+    "ModelConfig",
     "PCTrainingConfig",
     "VisionDatasetSplit",
     "VisionPCConfig",

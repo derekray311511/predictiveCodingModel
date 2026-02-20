@@ -1,42 +1,45 @@
-from dataclasses import dataclass
 import math
 from statistics import mean
 from typing import Dict, List
 
 import torch
+from tqdm.auto import tqdm
 
+from .config import VisionPCConfig
 from .pc_classifier import PredictiveCodingClassifier
 from .vision_data import VisionDatasetSplit, iterate_supervised_batches
 
 
-@dataclass(frozen=True)
-class VisionPCConfig:
-    hidden_dim: int = 64
-    epochs: int = 20
-    batch_size: int = 128
-    inference_steps: int = 30
-    inference_lr: float = 0.05
-    learning_lr: float = 0.01
-    label_error_weight: float = 2.0
-    device: str = "cpu"
-
-
 def train_pc_vision(
-    dataset: VisionDatasetSplit, config: VisionPCConfig, seed: int
+    dataset: VisionDatasetSplit,
+    config: VisionPCConfig,
+    seed: int,
+    show_progress: bool = False,
+    progress_desc: str | None = None,
 ) -> Dict[str, object]:
     torch.manual_seed(seed)
 
     model = PredictiveCodingClassifier(
         input_dim=dataset.train_x.size(1),
-        hidden_dim=config.hidden_dim,
+        hidden_dims=config.hidden_dims,
         num_classes=len(dataset.class_names),
         seed=seed,
         device=config.device,
         label_error_weight=config.label_error_weight,
+        top_prior_weight=config.top_prior_weight,
     )
 
     history: List[Dict[str, float]] = []
-    for epoch in range(config.epochs):
+    epoch_iter = range(config.epochs)
+    if show_progress:
+        epoch_iter = tqdm(
+            epoch_iter,
+            desc=progress_desc or "Vision PC",
+            unit="epoch",
+            leave=False,
+        )
+
+    for epoch in epoch_iter:
         train_acc_batches: List[float] = []
         train_mse_batches: List[float] = []
         initial_energies: List[float] = []
@@ -88,6 +91,13 @@ def train_pc_vision(
                 "mean_energy_ratio": mean(energy_ratio) if energy_ratio else float("nan"),
             }
         )
+        if show_progress and hasattr(epoch_iter, "set_postfix"):
+            epoch_iter.set_postfix(
+                {
+                    "val_acc": f"{val_metrics['accuracy'] * 100:.1f}%",
+                    "val_mse": f"{val_metrics['reconstruction_mse']:.4f}",
+                }
+            )
 
     test_metrics = model.evaluate(
         x=dataset.test_x,
@@ -102,4 +112,5 @@ def train_pc_vision(
         "final_epoch": history[-1],
         "test_accuracy": test_metrics["accuracy"],
         "test_reconstruction_mse": test_metrics["reconstruction_mse"],
+        "architecture": model.parameter_counts(),
     }

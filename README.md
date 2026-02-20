@@ -49,6 +49,14 @@ pip install -r requirements.txt
 
 ## Run
 
+### 0) Architecture/parameter control in `config.py`
+
+模型層數與每層大小可直接在 `predictive_coding/config.py` 調整：
+
+- `ModelConfig.pc_layer_dims`：PC 各層維度（例：`(20, 10, 5)`）
+- `ModelConfig.ae_hidden_dims`：AE encoder 各層維度（decoder 會自動鏡像）
+- `VisionPCConfig.hidden_dims`：Vision PC hidden layers（例：`(128, 64)`）
+
 ### 1) Quick PC demo
 
 ```bash
@@ -69,6 +77,7 @@ python run_experiment.py
 預設會：
 - 跑 PC、Backprop AE、PCA
 - 使用多個 seeds（預設 3）
+- 顯示訓練進度條（含 ETA）
 - 輸出摘要到終端
 - 寫完整結果到 `results/experiment_summary.json`
 - 輸出 PC 能量曲線圖到 `results/pc_energy_curve.png`
@@ -78,6 +87,8 @@ python run_experiment.py
 ```bash
 python run_experiment.py \
   --num-seeds 5 \
+  --pc-layer-dims 20,10,5 \
+  --ae-hidden-dims 10,5 \
   --epochs 80 \
   --inference-steps 40 \
   --inference-lr 0.05 \
@@ -90,6 +101,12 @@ python run_experiment.py \
 python run_experiment.py --energy-plot results/my_energy_curve.png
 ```
 
+關閉進度條：
+
+```bash
+python run_experiment.py --no-progress
+```
+
 ### 3) Vision dataset: classification + reconstruction visualization
 
 用現成資料集驗證 PC 可行性，並輸出「輸入圖、重建圖、模型預測類別」。
@@ -99,6 +116,7 @@ python run_experiment.py --energy-plot results/my_energy_curve.png
 ```bash
 python run_vision_experiment.py \
   --dataset mnist \
+  --hidden-dims 128,64 \
   --epochs 20 \
   --train-limit 12000 \
   --test-limit 2000
@@ -114,6 +132,12 @@ python run_vision_experiment.py \
 python run_vision_experiment.py --dataset fashion_mnist
 ```
 
+關閉進度條：
+
+```bash
+python run_vision_experiment.py --no-progress
+```
+
 推薦順序：
 - `MNIST`：先驗證流程（收斂快、穩定）
 - `FashionMNIST`：再測泛化（分類更難，較接近真實情境）
@@ -126,6 +150,7 @@ python run_vision_experiment.py --dataset fashion_mnist
 - `Backprop AE test MSE`、`PCA test MSE`：對照基準
 - `PC energy ratio`：內部推論階段是否有效降低能量（通常 < 1 代表收斂方向正確）
 - `PC val improve rate`：多 seeds 中，PC 是否穩定讓 val MSE 變好
+- `PC params / layer`、`AE total parameters`：模型參數量（可直接看不同層設定造成的變化）
 - `results/pc_energy_curve.png`：x 軸是 epoch，y 軸是能量(error)；同時顯示 inference 前與 inference 後的平均能量
 - `results/vision_reconstruction_examples.png`：每列左圖是輸入，右圖是重建；標題顯示 true label 與 predicted label
 

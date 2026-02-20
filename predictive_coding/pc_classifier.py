@@ -6,34 +6,70 @@ from .vision_data import iterate_supervised_batches
 
 
 class PredictiveCodingClassifier:
-    """PC model for reconstruction + classification on image vectors."""
+    """Multi-layer PC model for reconstruction + classification."""
 
     def __init__(
         self,
         input_dim: int,
-        hidden_dim: int,
+        hidden_dims: tuple[int, ...],
         num_classes: int,
         seed: int = 0,
         device: str = "cpu",
         weight_scale: float = 0.1,
         label_error_weight: float = 2.0,
+        top_prior_weight: float = 0.0,
     ) -> None:
+        if len(hidden_dims) == 0:
+            raise ValueError("hidden_dims must contain at least one layer size.")
+
         self.input_dim = input_dim
-        self.hidden_dim = hidden_dim
+        self.hidden_dims = tuple(hidden_dims)
         self.num_classes = num_classes
         self.device = torch.device(device)
         self.label_error_weight = label_error_weight
+        self.top_prior_weight = top_prior_weight
+
+        self.layer_dims = (input_dim, *self.hidden_dims)
+        self.num_hidden_layers = len(self.hidden_dims)
 
         generator = torch.Generator().manual_seed(seed)
-        self.W_x = weight_scale * torch.randn(
-            input_dim, hidden_dim, generator=generator, device=self.device
-        )
+        self.W_x: List[torch.Tensor] = []
+        for low_dim, high_dim in zip(self.layer_dims[:-1], self.layer_dims[1:]):
+            self.W_x.append(
+                weight_scale
+                * torch.randn(low_dim, high_dim, generator=generator, device=self.device)
+            )
+
+        top_dim = self.layer_dims[-1]
         self.W_y = weight_scale * torch.randn(
-            num_classes, hidden_dim, generator=generator, device=self.device
+            num_classes, top_dim, generator=generator, device=self.device
         )
+
+    def parameter_counts(self) -> Dict[str, object]:
+        x_counts = [int(weight.numel()) for weight in self.W_x]
+        y_count = int(self.W_y.numel())
+        return {
+            "x_path": x_counts,
+            "y_head": y_count,
+            "total": sum(x_counts) + y_count,
+            "layer_dims": list(self.layer_dims),
+        }
 
     def _one_hot(self, y: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.one_hot(y, num_classes=self.num_classes).to(torch.float32)
+
+    def _initialize_states(self, x: torch.Tensor) -> List[torch.Tensor]:
+        states: List[torch.Tensor] = [x]
+        for dim in self.hidden_dims:
+            states.append(torch.zeros(x.size(0), dim, device=x.device, dtype=x.dtype))
+        return states
+
+    def _compute_x_errors(self, states: List[torch.Tensor]) -> List[torch.Tensor]:
+        errors: List[torch.Tensor] = []
+        for layer_idx, weight in enumerate(self.W_x):
+            prediction = states[layer_idx + 1] @ weight.T
+            errors.append(states[layer_idx] - prediction)
+        return errors
 
     def infer_activities(
         self,
@@ -41,41 +77,63 @@ class PredictiveCodingClassifier:
         y_target: torch.Tensor | None,
         inference_steps: int,
         inference_lr: float,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+    ) -> Tuple[List[torch.Tensor], Dict[str, float]]:
         with torch.no_grad():
-            h = torch.zeros(x.size(0), self.hidden_dim, device=x.device, dtype=x.dtype)
+            states = self._initialize_states(x)
             initial_energy = None
 
             for step in range(inference_steps):
-                x_pred = h @ self.W_x.T
-                err_x = x - x_pred
-                dh = err_x @ self.W_x
+                x_errors = self._compute_x_errors(states)
+                top_state = states[-1]
+                y_error = None
 
-                energy = 0.5 * err_x.square().sum(dim=1).mean()
+                energy = torch.zeros(1, device=x.device, dtype=x.dtype)
+                for err in x_errors:
+                    energy = energy + 0.5 * err.square().sum(dim=1).mean()
+
                 if y_target is not None:
-                    y_pred = h @ self.W_y.T
-                    err_y = y_target - y_pred
-                    energy = energy + 0.5 * self.label_error_weight * err_y.square().sum(
+                    y_prediction = top_state @ self.W_y.T
+                    y_error = y_target - y_prediction
+                    energy = energy + 0.5 * self.label_error_weight * y_error.square().sum(
                         dim=1
                     ).mean()
-                    dh = dh + self.label_error_weight * (err_y @ self.W_y)
+                if self.top_prior_weight > 0:
+                    energy = energy + 0.5 * self.top_prior_weight * top_state.square().sum(
+                        dim=1
+                    ).mean()
 
                 if step == 0:
                     initial_energy = float(energy.item())
 
-                h.add_(inference_lr * dh)
+                next_states: List[torch.Tensor] = [states[0]]
+                for hidden_idx in range(1, len(states)):
+                    driving = x_errors[hidden_idx - 1] @ self.W_x[hidden_idx - 1]
+                    if hidden_idx < self.num_hidden_layers:
+                        driving = driving - x_errors[hidden_idx]
+                    else:
+                        if y_error is not None:
+                            driving = driving + self.label_error_weight * (y_error @ self.W_y)
+                        if self.top_prior_weight > 0:
+                            driving = driving - self.top_prior_weight * states[hidden_idx]
+                    next_states.append(states[hidden_idx] + inference_lr * driving)
+                states = next_states
 
-            x_pred = h @ self.W_x.T
-            err_x = x - x_pred
-            final_energy = 0.5 * err_x.square().sum(dim=1).mean()
+            x_errors = self._compute_x_errors(states)
+            top_state = states[-1]
+            final_energy = torch.zeros(1, device=x.device, dtype=x.dtype)
+            for err in x_errors:
+                final_energy = final_energy + 0.5 * err.square().sum(dim=1).mean()
             if y_target is not None:
-                y_pred = h @ self.W_y.T
-                err_y = y_target - y_pred
-                final_energy = final_energy + 0.5 * self.label_error_weight * err_y.square().sum(
+                y_error = y_target - (top_state @ self.W_y.T)
+                final_energy = final_energy + 0.5 * self.label_error_weight * y_error.square().sum(
+                    dim=1
+                ).mean()
+            if self.top_prior_weight > 0:
+                final_energy = final_energy + 0.5 * self.top_prior_weight * top_state.square().sum(
                     dim=1
                 ).mean()
 
-            return h, {
+            return states, {
                 "initial_energy": initial_energy if initial_energy is not None else float("nan"),
                 "final_energy": float(final_energy.item()),
             }
@@ -90,26 +148,29 @@ class PredictiveCodingClassifier:
     ) -> Dict[str, float]:
         with torch.no_grad():
             y_onehot = self._one_hot(y).to(x.device)
-            h, energy = self.infer_activities(
+            states, energy = self.infer_activities(
                 x=x,
                 y_target=y_onehot,
                 inference_steps=inference_steps,
                 inference_lr=inference_lr,
             )
 
-            x_pred = h @ self.W_x.T
-            y_pred = h @ self.W_y.T
-            err_x = x - x_pred
-            err_y = y_onehot - y_pred
+            x_errors = self._compute_x_errors(states)
+            y_pred = states[-1] @ self.W_y.T
+            y_error = y_onehot - y_pred
 
-            dW_x = (err_x.T @ h) / x.size(0)
-            dW_y = self.label_error_weight * (err_y.T @ h) / x.size(0)
-            self.W_x.add_(learning_lr * dW_x)
+            batch_size = x.size(0)
+            for layer_idx in range(self.num_hidden_layers):
+                upper_state = states[layer_idx + 1]
+                d_weight = (x_errors[layer_idx].T @ upper_state) / batch_size
+                self.W_x[layer_idx].add_(learning_lr * d_weight)
+
+            dW_y = self.label_error_weight * (y_error.T @ states[-1]) / batch_size
             self.W_y.add_(learning_lr * dW_y)
 
             predictions = y_pred.argmax(dim=1)
             accuracy = (predictions == y).to(torch.float32).mean().item()
-            recon_mse = err_x.square().mean().item()
+            recon_mse = x_errors[0].square().mean().item()
             return {
                 "initial_energy": energy["initial_energy"],
                 "final_energy": energy["final_energy"],
@@ -121,14 +182,14 @@ class PredictiveCodingClassifier:
         self, x: torch.Tensor, inference_steps: int, inference_lr: float
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
-            h, _ = self.infer_activities(
+            states, _ = self.infer_activities(
                 x=x,
                 y_target=None,
                 inference_steps=inference_steps,
                 inference_lr=inference_lr,
             )
-            x_pred = h @ self.W_x.T
-            y_logits = h @ self.W_y.T
+            x_pred = states[1] @ self.W_x[0].T
+            y_logits = states[-1] @ self.W_y.T
             return x_pred, y_logits
 
     def evaluate(

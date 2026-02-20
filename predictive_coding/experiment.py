@@ -2,6 +2,8 @@ from dataclasses import asdict
 from statistics import mean, pstdev
 from typing import Dict, List
 
+from tqdm.auto import tqdm
+
 from .baselines import pca_reconstruction_mse, train_backprop_autoencoder
 from .config import ExperimentConfig, PCTrainingConfig
 from .data import DatasetSplit, build_dataset, iterate_batches, set_seed
@@ -10,17 +12,19 @@ from .pc_model import PredictiveCodingLinear
 
 def run_predictive_coding_training(
     dataset: DatasetSplit,
-    hidden_dim: int,
+    layer_dims: tuple[int, ...],
     config: PCTrainingConfig,
     seed: int,
     device: str,
+    show_progress: bool = False,
+    progress_desc: str | None = None,
 ) -> Dict[str, object]:
     set_seed(seed)
     model = PredictiveCodingLinear(
-        input_dim=dataset.train.size(1),
-        hidden_dim=hidden_dim,
+        layer_dims=layer_dims,
         seed=seed,
         device=device,
+        top_prior_weight=config.top_prior_weight,
     )
 
     initial_train_mse = model.reconstruction_mse(
@@ -37,7 +41,16 @@ def run_predictive_coding_training(
     )
 
     history: List[Dict[str, float]] = []
-    for epoch in range(config.epochs):
+    epoch_iter = range(config.epochs)
+    if show_progress:
+        epoch_iter = tqdm(
+            epoch_iter,
+            desc=progress_desc or "PC",
+            unit="epoch",
+            leave=False,
+        )
+
+    for epoch in epoch_iter:
         energy_ratios: List[float] = []
         initial_energies: List[float] = []
         final_energies: List[float] = []
@@ -84,6 +97,10 @@ def run_predictive_coding_training(
                 "mean_energy_ratio": mean_energy_ratio,
             }
         )
+        if show_progress and hasattr(epoch_iter, "set_postfix"):
+            epoch_iter.set_postfix(
+                {"val_mse": f"{val_mse:.4f}", "energy_ratio": f"{mean_energy_ratio:.4f}"}
+            )
 
     test_mse = model.reconstruction_mse(
         dataset.test,
@@ -101,30 +118,56 @@ def run_predictive_coding_training(
         "history": history,
         "final_epoch": final_epoch,
         "val_mse_improved": final_val_mse < initial_val_mse,
+        "architecture": model.architecture_info(),
     }
 
 
-def _run_single_seed(config: ExperimentConfig, run_seed: int) -> Dict[str, object]:
+def _run_single_seed(
+    config: ExperimentConfig,
+    run_seed: int,
+    run_index: int,
+    total_runs: int,
+    show_progress: bool,
+) -> Dict[str, object]:
+    if not config.model.pc_layer_dims:
+        raise ValueError("config.model.pc_layer_dims cannot be empty.")
+    if config.model.pc_layer_dims[0] != config.data.input_dim:
+        raise ValueError(
+            "config.data.input_dim must match the first value of config.model.pc_layer_dims."
+        )
+
     dataset = build_dataset(config.data, seed=run_seed)
+    pc_layer_dims = config.model.pc_layer_dims
+    ae_hidden_dims = (
+        config.model.ae_hidden_dims
+        if config.model.ae_hidden_dims
+        else tuple(config.model.pc_layer_dims[1:])
+    )
+    if len(ae_hidden_dims) == 0:
+        raise ValueError("AE hidden dims cannot be empty.")
 
     pc_result = run_predictive_coding_training(
         dataset=dataset,
-        hidden_dim=config.data.latent_dim,
+        layer_dims=pc_layer_dims,
         config=config.pc,
         seed=run_seed,
         device=config.device,
+        show_progress=show_progress,
+        progress_desc=f"PC seed {run_index}/{total_runs}",
     )
     backprop_result = train_backprop_autoencoder(
         dataset=dataset,
-        hidden_dim=config.data.latent_dim,
+        hidden_dims=ae_hidden_dims,
         config=config.baseline,
         seed=run_seed + 1000,
         device=config.device,
+        show_progress=show_progress,
+        progress_desc=f"AE seed {run_index}/{total_runs}",
     )
     pca_test_mse = pca_reconstruction_mse(
         train_data=dataset.train,
         eval_data=dataset.test,
-        k=config.data.latent_dim,
+        k=min(pc_layer_dims[-1], dataset.train.size(1)),
     )
 
     return {
@@ -175,11 +218,23 @@ def _summarize_runs(runs: List[Dict[str, object]]) -> Dict[str, float]:
     }
 
 
-def run_experiment(config: ExperimentConfig) -> Dict[str, object]:
+def run_experiment(config: ExperimentConfig, show_progress: bool = False) -> Dict[str, object]:
     runs: List[Dict[str, object]] = []
-    for offset in range(config.num_seeds):
+    seed_iter = range(config.num_seeds)
+    if show_progress and config.num_seeds > 1:
+        seed_iter = tqdm(seed_iter, desc="Seeds", unit="seed")
+
+    for offset in seed_iter:
         run_seed = config.seed + offset
-        runs.append(_run_single_seed(config, run_seed))
+        runs.append(
+            _run_single_seed(
+                config=config,
+                run_seed=run_seed,
+                run_index=offset + 1,
+                total_runs=config.num_seeds,
+                show_progress=show_progress,
+            )
+        )
 
     summary = _summarize_runs(runs)
     return {"config": asdict(config), "summary": summary, "runs": runs}
