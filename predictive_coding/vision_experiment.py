@@ -7,6 +7,7 @@ from tqdm.auto import tqdm
 
 from .config import VisionPCConfig
 from .pc_classifier import PredictiveCodingClassifier
+from .vision_augmentation import VisionAugmenter
 from .vision_data import VisionDatasetSplit, iterate_supervised_batches
 
 
@@ -27,7 +28,9 @@ def train_pc_vision(
         device=config.device,
         label_error_weight=config.label_error_weight,
         top_prior_weight=config.top_prior_weight,
+        activation=config.activation,
     )
+    augmenter = VisionAugmenter(config=config.augmentation, image_shape=dataset.image_shape)
 
     history: List[Dict[str, float]] = []
     epoch_iter = range(config.epochs)
@@ -52,6 +55,7 @@ def train_pc_vision(
             shuffle=True,
             seed=seed + epoch,
         ):
+            batch_x = augmenter.augment_batch(batch_x)
             batch_x = batch_x.to(config.device)
             batch_y = batch_y.to(config.device)
             metrics = model.learning_step(
@@ -78,12 +82,14 @@ def train_pc_vision(
             for i, f in zip(initial_energies, final_energies)
             if i > 0 and math.isfinite(i) and math.isfinite(f)
         ]
+        train_accuracy_epoch = mean(train_acc_batches)
+        train_reconstruction_mse_epoch = mean(train_mse_batches)
 
         history.append(
             {
                 "epoch": epoch + 1,
-                "train_accuracy": mean(train_acc_batches),
-                "train_reconstruction_mse": mean(train_mse_batches),
+                "train_accuracy": train_accuracy_epoch,
+                "train_reconstruction_mse": train_reconstruction_mse_epoch,
                 "val_accuracy": val_metrics["accuracy"],
                 "val_reconstruction_mse": val_metrics["reconstruction_mse"],
                 "mean_initial_energy": mean(initial_energies),
@@ -94,6 +100,7 @@ def train_pc_vision(
         if show_progress and hasattr(epoch_iter, "set_postfix"):
             epoch_iter.set_postfix(
                 {
+                    "train_acc": f"{train_accuracy_epoch * 100:.1f}%",
                     "val_acc": f"{val_metrics['accuracy'] * 100:.1f}%",
                     "val_mse": f"{val_metrics['reconstruction_mse']:.4f}",
                 }

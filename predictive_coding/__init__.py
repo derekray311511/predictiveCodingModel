@@ -6,6 +6,7 @@ from .config import (
     ExperimentConfig,
     ModelConfig,
     PCTrainingConfig,
+    VisionAugmentationConfig,
     VisionPCConfig,
 )
 from .data import DatasetSplit, build_dataset, iterate_batches
@@ -21,6 +22,7 @@ __all__ = [
     "ModelConfig",
     "PCTrainingConfig",
     "VisionDatasetSplit",
+    "VisionAugmentationConfig",
     "VisionPCConfig",
     "build_dataset",
     "iterate_batches",

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from predictive_coding.config import VisionPCConfig
+from predictive_coding.config import VisionAugmentationConfig, VisionPCConfig
 from predictive_coding.vision_data import load_vision_dataset
 from predictive_coding.vision_experiment import train_pc_vision
 from predictive_coding.vision_plotting import save_reconstruction_examples
@@ -42,6 +42,13 @@ def parse_args() -> argparse.Namespace:
         default=_dims_to_text(base.hidden_dims),
         help="Comma-separated hidden layer dims, e.g. 128,64",
     )
+    parser.add_argument(
+        "--activation",
+        type=str,
+        choices=["linear", "relu", "softplus"],
+        default=base.activation,
+        help="Latent activation used in PC inference and weight updates.",
+    )
     parser.add_argument("--epochs", type=int, default=base.epochs)
     parser.add_argument("--batch-size", type=int, default=base.batch_size)
     parser.add_argument("--inference-steps", type=int, default=base.inference_steps)
@@ -50,6 +57,48 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--label-error-weight", type=float, default=base.label_error_weight)
     parser.add_argument("--top-prior-weight", type=float, default=base.top_prior_weight)
     parser.add_argument("--device", type=str, default=base.device)
+    parser.add_argument(
+        "--aug-enable",
+        action=argparse.BooleanOptionalAction,
+        default=base.augmentation.enabled,
+        help="Enable/disable data augmentation on training batches.",
+    )
+    parser.add_argument(
+        "--aug-rotation-degrees",
+        type=float,
+        default=base.augmentation.rotation_degrees,
+        help="Random rotation degrees for augmentation.",
+    )
+    parser.add_argument(
+        "--aug-translation",
+        type=float,
+        default=base.augmentation.translation,
+        help="Random translation ratio (0~1) for augmentation.",
+    )
+    parser.add_argument(
+        "--aug-scale-min",
+        type=float,
+        default=base.augmentation.scale_min,
+        help="Minimum random scale for augmentation.",
+    )
+    parser.add_argument(
+        "--aug-scale-max",
+        type=float,
+        default=base.augmentation.scale_max,
+        help="Maximum random scale for augmentation.",
+    )
+    parser.add_argument(
+        "--aug-erasing-prob",
+        type=float,
+        default=base.augmentation.erasing_prob,
+        help="Random erasing probability.",
+    )
+    parser.add_argument(
+        "--aug-noise-std",
+        type=float,
+        default=base.augmentation.noise_std,
+        help="Gaussian noise std added after augmentation.",
+    )
     parser.add_argument("--num-visualize", type=int, default=8)
     parser.add_argument("--output", type=str, default="results/vision_pc_summary.json")
     parser.add_argument(
@@ -77,9 +126,19 @@ def main() -> None:
     )
 
     base_config = VisionPCConfig()
+    augmentation = VisionAugmentationConfig(
+        enabled=args.aug_enable,
+        rotation_degrees=args.aug_rotation_degrees,
+        translation=args.aug_translation,
+        scale_min=args.aug_scale_min,
+        scale_max=args.aug_scale_max,
+        erasing_prob=args.aug_erasing_prob,
+        noise_std=args.aug_noise_std,
+    )
     config = replace(
         base_config,
         hidden_dims=_parse_dims(args.hidden_dims),
+        activation=args.activation,
         epochs=args.epochs,
         batch_size=args.batch_size,
         inference_steps=args.inference_steps,
@@ -88,6 +147,7 @@ def main() -> None:
         label_error_weight=args.label_error_weight,
         top_prior_weight=args.top_prior_weight,
         device=args.device,
+        augmentation=augmentation,
     )
     result = train_pc_vision(
         dataset=dataset,
@@ -103,7 +163,9 @@ def main() -> None:
     print(f"Test reconstruction MSE:{result['test_reconstruction_mse']:.6f}")
     print(f"Final energy ratio:     {result['final_epoch']['mean_energy_ratio']:.6f}")
     print(f"Hidden dims:            {list(config.hidden_dims)}")
+    print(f"Activation:             {config.activation}")
     print(f"Param counts:           {result['architecture']}")
+    print(f"Augmentation:           {config.augmentation}")
 
     num_viz = min(args.num_visualize, dataset.test_x.size(0))
     sample_x = dataset.test_x[:num_viz].to(args.device)
@@ -137,6 +199,7 @@ def main() -> None:
             "test_limit": args.test_limit,
             "val_ratio": args.val_ratio,
             "hidden_dims": list(config.hidden_dims),
+            "activation": config.activation,
             "epochs": args.epochs,
             "batch_size": args.batch_size,
             "inference_steps": args.inference_steps,
@@ -145,6 +208,15 @@ def main() -> None:
             "label_error_weight": args.label_error_weight,
             "top_prior_weight": args.top_prior_weight,
             "device": args.device,
+            "augmentation": {
+                "enabled": config.augmentation.enabled,
+                "rotation_degrees": config.augmentation.rotation_degrees,
+                "translation": config.augmentation.translation,
+                "scale_min": config.augmentation.scale_min,
+                "scale_max": config.augmentation.scale_max,
+                "erasing_prob": config.augmentation.erasing_prob,
+                "noise_std": config.augmentation.noise_std,
+            },
         },
         "history": result["history"],
         "final_epoch": result["final_epoch"],

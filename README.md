@@ -28,15 +28,21 @@
 PredictiveCodingModel/
 ├── PC_model.py                   # PC quick demo (single run)
 ├── run_experiment.py             # Full experiment runner (PC + baselines + multi-seed)
+├── run_vision_experiment.py      # Vision PC runner (MNIST/FashionMNIST)
 ├── requirements.txt
 ├── README.md
 └── predictive_coding/
     ├── __init__.py
-    ├── config.py                 # Data/PC/Baseline/Experiment configs
+    ├── config.py                 # All configs (PC/baseline/vision/augmentation)
     ├── data.py                   # Synthetic dataset + split + batching
     ├── pc_model.py               # Predictive coding core model
+    ├── pc_classifier.py          # Predictive coding classifier/reconstructor
     ├── baselines.py              # Backprop autoencoder + PCA
-    └── experiment.py             # Training loop + aggregation
+    ├── vision_data.py            # Torchvision dataset loading + split
+    ├── vision_augmentation.py    # Train-time data augmentation
+    ├── vision_experiment.py      # Vision training/eval loop
+    ├── experiment.py             # Training loop + aggregation
+    └── vision_plotting.py        # Reconstruction visualization
 ```
 
 ## Setup
@@ -56,6 +62,8 @@ pip install -r requirements.txt
 - `ModelConfig.pc_layer_dims`：PC 各層維度（例：`(20, 10, 5)`）
 - `ModelConfig.ae_hidden_dims`：AE encoder 各層維度（decoder 會自動鏡像）
 - `VisionPCConfig.hidden_dims`：Vision PC hidden layers（例：`(128, 64)`）
+- `VisionPCConfig.activation`：hidden activation（`linear` / `relu` / `softplus`，預設 `softplus`）
+- `VisionPCConfig.augmentation`：Vision data augmentation 設定（旋轉/平移/縮放/擦除/雜訊）
 
 ### 1) Quick PC demo
 
@@ -117,9 +125,24 @@ python run_experiment.py --no-progress
 python run_vision_experiment.py \
   --dataset mnist \
   --hidden-dims 128,64 \
+  --activation softplus \
   --epochs 20 \
   --train-limit 12000 \
   --test-limit 2000
+```
+
+開啟 data augmentation（只作用於 train batches）：
+
+```bash
+python run_vision_experiment.py \
+  --dataset mnist \
+  --aug-enable \
+  --aug-rotation-degrees 12 \
+  --aug-translation 0.12 \
+  --aug-scale-min 0.9 \
+  --aug-scale-max 1.1 \
+  --aug-erasing-prob 0.15 \
+  --aug-noise-std 0.02
 ```
 
 輸出：
@@ -136,6 +159,12 @@ python run_vision_experiment.py --dataset fashion_mnist
 
 ```bash
 python run_vision_experiment.py --no-progress
+```
+
+切換 activation：
+
+```bash
+python run_vision_experiment.py --activation relu
 ```
 
 推薦順序：

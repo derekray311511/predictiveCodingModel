@@ -48,13 +48,26 @@ class ExperimentConfig:
 
 
 @dataclass(frozen=True)
+class VisionAugmentationConfig:
+    enabled: bool = False
+    rotation_degrees: float = 2.5
+    translation: float = 0.1
+    scale_min: float = 0.95
+    scale_max: float = 1.05
+    erasing_prob: float = 0.0
+    noise_std: float = 0.0
+
+
+@dataclass(frozen=True)
 class VisionPCConfig:
-    hidden_dims: tuple[int, ...] = (64,)
-    epochs: int = 100
-    batch_size: int = 128
-    inference_steps: int = 50
+    hidden_dims: tuple[int, ...] = (128,)
+    activation: str = "softplus"
+    epochs: int = 200
+    batch_size: int = 512
+    inference_steps: int = 40
     inference_lr: float = 0.05
-    learning_lr: float = 0.01
-    label_error_weight: float = 2.0
+    learning_lr: float = 0.005
+    label_error_weight: float = 1.0
     top_prior_weight: float = 0.0
     device: str = "cpu"
+    augmentation: VisionAugmentationConfig = field(default_factory=VisionAugmentationConfig)

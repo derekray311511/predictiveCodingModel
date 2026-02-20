@@ -1,6 +1,7 @@
 from typing import Dict, List, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from .vision_data import iterate_supervised_batches
 
@@ -18,9 +19,14 @@ class PredictiveCodingClassifier:
         weight_scale: float = 0.1,
         label_error_weight: float = 2.0,
         top_prior_weight: float = 0.0,
+        activation: str = "softplus",
     ) -> None:
         if len(hidden_dims) == 0:
             raise ValueError("hidden_dims must contain at least one layer size.")
+
+        activation_lower = activation.lower()
+        if activation_lower not in {"linear", "relu", "softplus"}:
+            raise ValueError("activation must be one of: linear, relu, softplus.")
 
         self.input_dim = input_dim
         self.hidden_dims = tuple(hidden_dims)
@@ -28,6 +34,7 @@ class PredictiveCodingClassifier:
         self.device = torch.device(device)
         self.label_error_weight = label_error_weight
         self.top_prior_weight = top_prior_weight
+        self.activation = activation_lower
 
         self.layer_dims = (input_dim, *self.hidden_dims)
         self.num_hidden_layers = len(self.hidden_dims)
@@ -35,15 +42,16 @@ class PredictiveCodingClassifier:
         generator = torch.Generator().manual_seed(seed)
         self.W_x: List[torch.Tensor] = []
         for low_dim, high_dim in zip(self.layer_dims[:-1], self.layer_dims[1:]):
-            self.W_x.append(
-                weight_scale
-                * torch.randn(low_dim, high_dim, generator=generator, device=self.device)
+            weight = weight_scale * torch.randn(
+                low_dim, high_dim, generator=generator, dtype=torch.float32
             )
+            self.W_x.append(weight.to(self.device))
 
         top_dim = self.layer_dims[-1]
         self.W_y = weight_scale * torch.randn(
-            num_classes, top_dim, generator=generator, device=self.device
+            num_classes, top_dim, generator=generator, dtype=torch.float32
         )
+        self.W_y = self.W_y.to(self.device)
 
     def parameter_counts(self) -> Dict[str, object]:
         x_counts = [int(weight.numel()) for weight in self.W_x]
@@ -64,10 +72,25 @@ class PredictiveCodingClassifier:
             states.append(torch.zeros(x.size(0), dim, device=x.device, dtype=x.dtype))
         return states
 
+    def _apply_activation(self, state: torch.Tensor) -> torch.Tensor:
+        if self.activation == "linear":
+            return state
+        if self.activation == "relu":
+            return torch.relu(state)
+        return F.softplus(state)
+
+    def _activation_derivative(self, state: torch.Tensor) -> torch.Tensor:
+        if self.activation == "linear":
+            return torch.ones_like(state)
+        if self.activation == "relu":
+            # Use a valid subgradient at 0 to avoid stalled inference from zero init.
+            return (state >= 0).to(state.dtype)
+        return torch.sigmoid(state)
+
     def _compute_x_errors(self, states: List[torch.Tensor]) -> List[torch.Tensor]:
         errors: List[torch.Tensor] = []
         for layer_idx, weight in enumerate(self.W_x):
-            prediction = states[layer_idx + 1] @ weight.T
+            prediction = self._apply_activation(states[layer_idx + 1]) @ weight.T
             errors.append(states[layer_idx] - prediction)
         return errors
 
@@ -92,7 +115,7 @@ class PredictiveCodingClassifier:
                     energy = energy + 0.5 * err.square().sum(dim=1).mean()
 
                 if y_target is not None:
-                    y_prediction = top_state @ self.W_y.T
+                    y_prediction = self._apply_activation(top_state) @ self.W_y.T
                     y_error = y_target - y_prediction
                     energy = energy + 0.5 * self.label_error_weight * y_error.square().sum(
                         dim=1
@@ -107,15 +130,20 @@ class PredictiveCodingClassifier:
 
                 next_states: List[torch.Tensor] = [states[0]]
                 for hidden_idx in range(1, len(states)):
-                    driving = x_errors[hidden_idx - 1] @ self.W_x[hidden_idx - 1]
+                    state = states[hidden_idx]
+                    act_grad = self._activation_derivative(state)
+                    driving = (x_errors[hidden_idx - 1] @ self.W_x[hidden_idx - 1]) * act_grad
                     if hidden_idx < self.num_hidden_layers:
                         driving = driving - x_errors[hidden_idx]
                     else:
                         if y_error is not None:
-                            driving = driving + self.label_error_weight * (y_error @ self.W_y)
+                            driving = (
+                                driving
+                                + self.label_error_weight * (y_error @ self.W_y) * act_grad
+                            )
                         if self.top_prior_weight > 0:
-                            driving = driving - self.top_prior_weight * states[hidden_idx]
-                    next_states.append(states[hidden_idx] + inference_lr * driving)
+                            driving = driving - self.top_prior_weight * state
+                    next_states.append(state + inference_lr * driving)
                 states = next_states
 
             x_errors = self._compute_x_errors(states)
@@ -124,7 +152,7 @@ class PredictiveCodingClassifier:
             for err in x_errors:
                 final_energy = final_energy + 0.5 * err.square().sum(dim=1).mean()
             if y_target is not None:
-                y_error = y_target - (top_state @ self.W_y.T)
+                y_error = y_target - (self._apply_activation(top_state) @ self.W_y.T)
                 final_energy = final_energy + 0.5 * self.label_error_weight * y_error.square().sum(
                     dim=1
                 ).mean()
@@ -156,16 +184,18 @@ class PredictiveCodingClassifier:
             )
 
             x_errors = self._compute_x_errors(states)
-            y_pred = states[-1] @ self.W_y.T
+            y_pred = self._apply_activation(states[-1]) @ self.W_y.T
             y_error = y_onehot - y_pred
 
             batch_size = x.size(0)
             for layer_idx in range(self.num_hidden_layers):
-                upper_state = states[layer_idx + 1]
+                upper_state = self._apply_activation(states[layer_idx + 1])
                 d_weight = (x_errors[layer_idx].T @ upper_state) / batch_size
                 self.W_x[layer_idx].add_(learning_lr * d_weight)
 
-            dW_y = self.label_error_weight * (y_error.T @ states[-1]) / batch_size
+            dW_y = (
+                self.label_error_weight * (y_error.T @ self._apply_activation(states[-1]))
+            ) / batch_size
             self.W_y.add_(learning_lr * dW_y)
 
             predictions = y_pred.argmax(dim=1)
@@ -188,8 +218,8 @@ class PredictiveCodingClassifier:
                 inference_steps=inference_steps,
                 inference_lr=inference_lr,
             )
-            x_pred = states[1] @ self.W_x[0].T
-            y_logits = states[-1] @ self.W_y.T
+            x_pred = self._apply_activation(states[1]) @ self.W_x[0].T
+            y_logits = self._apply_activation(states[-1]) @ self.W_y.T
             return x_pred, y_logits
 
     def evaluate(
