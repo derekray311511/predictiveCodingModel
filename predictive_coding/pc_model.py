@@ -28,8 +28,9 @@ class PredictiveCodingLinear:
         self.weights: List[torch.Tensor] = []
         for low_dim, high_dim in zip(layer_dims[:-1], layer_dims[1:]):
             weight = weight_scale * torch.randn(
-                low_dim, high_dim, generator=generator, device=self.device
+                low_dim, high_dim, generator=generator, dtype=torch.float32
             )
+            weight = weight.to(self.device)
             self.weights.append(weight)
 
     def parameter_counts(self) -> List[int]:
